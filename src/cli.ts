@@ -36,8 +36,15 @@ interface CliConfig {
   appId: string;
   roomId: string;
   nick: string;
-  /** Upstream engine: 'codec' (token-id sglang/vLLM) or 'colibri' (OpenAI-SSE text). */
-  engine: 'codec' | 'colibri';
+  /**
+   * Upstream engine:
+   *  - 'codec'   — token-id msgpack (Codec-patched sglang/vLLM/llama.cpp)
+   *  - 'openai'  — generic OpenAI-SSE text (ollama, vLLM, llama.cpp, LM Studio…)
+   *  - 'colibri' — 'openai' preset for colibrì's coli serve (deep_answer)
+   */
+  engine: 'codec' | 'openai' | 'colibri';
+  /** Tool name advertised by the text (openai/colibri) bridge. */
+  toolName: string;
   modelId: string;
   mapId: string;
   codecUrl: string;
@@ -63,7 +70,10 @@ function parseFlags(argv: readonly string[]): Partial<CliConfig> {
     ...(out.appId ? { appId: out.appId } : {}),
     ...(out.roomId ? { roomId: out.roomId } : {}),
     ...(out.nick ? { nick: out.nick } : {}),
-    ...(out.engine === 'colibri' || out.engine === 'codec' ? { engine: out.engine } : {}),
+    ...(out.engine === 'colibri' || out.engine === 'codec' || out.engine === 'openai'
+      ? { engine: out.engine }
+      : {}),
+    ...(out.toolName ? { toolName: out.toolName } : {}),
     ...(out.modelId ? { modelId: out.modelId } : {}),
     ...(out.mapId ? { mapId: out.mapId } : {}),
     // `--colibri-url` is an alias for `--codec-url` when engine=colibri.
@@ -86,7 +96,10 @@ function fromEnv(): Partial<CliConfig> {
     ...(env.LEGION_APP_ID ? { appId: env.LEGION_APP_ID } : {}),
     ...(env.LEGION_ROOM_ID ? { roomId: env.LEGION_ROOM_ID } : {}),
     ...(env.LEGION_NICK ? { nick: env.LEGION_NICK } : {}),
-    ...(env.LEGION_ENGINE === 'colibri' || env.LEGION_ENGINE === 'codec' ? { engine: env.LEGION_ENGINE } : {}),
+    ...(env.LEGION_ENGINE === 'colibri' || env.LEGION_ENGINE === 'codec' || env.LEGION_ENGINE === 'openai'
+      ? { engine: env.LEGION_ENGINE }
+      : {}),
+    ...(env.LEGION_TOOL_NAME ? { toolName: env.LEGION_TOOL_NAME } : {}),
     ...(env.LEGION_MODEL_ID ? { modelId: env.LEGION_MODEL_ID } : {}),
     ...(env.LEGION_MAP_ID ? { mapId: env.LEGION_MAP_ID } : {}),
     ...(env.LEGION_CODEC_URL
@@ -114,6 +127,7 @@ function resolveConfig(): CliConfig {
     roomId: args.roomId ?? env.roomId ?? 'legion-demo',
     nick: args.nick ?? env.nick ?? `bridge-${selfId.slice(0, 6)}`,
     engine: args.engine ?? env.engine ?? 'codec',
+    toolName: args.toolName ?? env.toolName ?? 'deep_answer',
     modelId: args.modelId ?? env.modelId,
     mapId: args.mapId ?? env.mapId,
     codecUrl: args.codecUrl ?? env.codecUrl,
@@ -132,9 +146,9 @@ function resolveConfig(): CliConfig {
   if (cfg.engine === 'codec' && !cfg.mapId) missing.push('--map-id (or LEGION_MAP_ID)');
   if (!cfg.codecUrl) {
     missing.push(
-      cfg.engine === 'colibri'
-        ? '--colibri-url (or LEGION_COLIBRI_URL)'
-        : '--codec-url (or LEGION_CODEC_URL)',
+      cfg.engine === 'codec'
+        ? '--codec-url (or LEGION_CODEC_URL)'
+        : '--colibri-url / --codec-url (the OpenAI endpoint base, or LEGION_COLIBRI_URL)',
     );
   }
   if (missing.length > 0) {
@@ -146,8 +160,10 @@ function resolveConfig(): CliConfig {
 
 async function main(): Promise<void> {
   const cfg = resolveConfig();
-  // The tool this bridge advertises depends on the upstream engine.
-  const engineTool = cfg.engine === 'colibri' ? 'deep_answer' : 'engine_run';
+  // The tool this bridge advertises depends on the upstream engine:
+  // codec exposes `engine_run` (token-ids); the text bridge exposes the
+  // configurable `toolName` (default `deep_answer`).
+  const engineTool = cfg.engine === 'codec' ? 'engine_run' : cfg.toolName;
   const toolNames = [engineTool, 'ping'];
   console.log('[legion-bridge] selfId=%s nick=%s', selfId, cfg.nick);
   console.log('[legion-bridge] engine=%s room=%s model=%s', cfg.engine, cfg.roomId, cfg.modelId);
@@ -244,12 +260,13 @@ async function main(): Promise<void> {
   // Register the engine tool via the matching bridge; updates the
   // registry, then we re-broadcast the cap so peers see the tool.
   const dispose =
-    cfg.engine === 'colibri'
+    cfg.engine !== 'codec'
       ? createColibriBridge({
           peer,
           registry,
           baseUrl: cfg.codecUrl,
           modelId: cfg.modelId,
+          toolName: engineTool,
           defaults: { max_tokens: 512, temperature: 0.7, top_p: 0.9 },
           systemPrompt: cfg.systemPrompt,
         })

@@ -1,10 +1,14 @@
 /**
- * colibrì HTTP → mesh bridge.
+ * Generic OpenAI-SSE (text) → mesh bridge. colibrì is the reference
+ * upstream, but this works against ANY OpenAI-compatible
+ * `/v1/chat/completions` server that streams JSON-SSE text — ollama,
+ * vLLM/sglang in OpenAI mode, llama.cpp server, LM Studio, colibrì's
+ * `coli serve`, etc. Configure the advertised tool name per deployment
+ * (`toolName`); the colibrì-flavoured default is `deep_answer`.
  *
  * The sibling of `bridge.ts` (the Codec/token-id bridge) for a very
- * different upstream: colibrì's stdlib OpenAI-compatible gateway
- * (`coli serve`), which speaks JSON-SSE and emits **text** deltas — not
- * Codec msgpack token-id frames.
+ * different upstream contract: JSON-SSE **text** deltas — not Codec
+ * msgpack token-id frames.
  *
  * Why a separate bridge instead of extending `engine_run`:
  *   - colibrì serves a 744B-class GLM-5.2 MoE from one native box. It is
@@ -51,6 +55,14 @@ export interface ColibriBridgeOptions {
   };
   /** Optional fixed system prompt prepended to every request. */
   systemPrompt?: string;
+  /**
+   * Name of the tool advertised in `cap.tools[]` and dispatched on `tc`.
+   * Default `deep_answer` (colibrì's big-model semantic). Set per
+   * deployment — e.g. a generic OpenAI peer might expose `ask_model`.
+   */
+  toolName?: string;
+  /** Override the advertised tool description. */
+  toolDescription?: string;
   /** Min ms between progressive `/ai` chat updates. Default 1500. */
   streamThrottleMs?: number;
   /**
@@ -62,14 +74,20 @@ export interface ColibriBridgeOptions {
   idleTimeoutMs?: number;
 }
 
-/** The `deep_answer` tool descriptor — advertised in `cap.tools[]`. */
-export function deepAnswerDescriptor(modelId: string, baseUrl: string): MeshToolDescriptor {
+/** Build the text-answer tool descriptor advertised in `cap.tools[]`. */
+export function deepAnswerDescriptor(
+  modelId: string,
+  baseUrl: string,
+  toolName = 'deep_answer',
+  description?: string,
+): MeshToolDescriptor {
   return {
-    name: 'deep_answer',
+    name: toolName,
     description:
-      `Escalate a hard question to ${modelId} (a large MoE model served by colibrì at ${baseUrl}). ` +
-      'Returns a considered TEXT answer. Slow — seconds per token — so expect a long wait, not a live stream. ' +
-      'Use for depth, hard reasoning, or structured extraction, NOT interactive chat.',
+      description ??
+      `Escalate a question to ${modelId} (served over an OpenAI-compatible endpoint at ${baseUrl}). ` +
+        'Returns a TEXT answer. May be slow (seconds per token for a large model) — expect a considered wait. ' +
+        'Use for depth, hard reasoning, or structured extraction.',
     inputSchema: {
       type: 'object',
       required: ['user'],
@@ -102,9 +120,10 @@ export function createColibriBridge(opts: ColibriBridgeOptions): () => void {
   const endpoint = `${baseUrl.replace(/\/$/, '')}/v1/chat/completions`;
   const throttleMs = opts.streamThrottleMs ?? 1500;
   const idleTimeoutMs = opts.idleTimeoutMs ?? 120_000;
+  const toolName = opts.toolName ?? 'deep_answer';
 
   registry.register({
-    descriptor: deepAnswerDescriptor(modelId, baseUrl),
+    descriptor: deepAnswerDescriptor(modelId, baseUrl, toolName, opts.toolDescription),
     validate: (args) => {
       if (typeof args.user !== 'string' || !args.user) return 'user must be a non-empty string';
       if (args.system !== undefined && typeof args.system !== 'string') return 'system must be a string';
@@ -168,10 +187,17 @@ export function createColibriBridge(opts: ColibriBridgeOptions): () => void {
   });
 
   return () => {
-    registry.unregister('deep_answer');
+    registry.unregister(toolName);
     unsubChat();
   };
 }
+
+/**
+ * Generic aliases — the bridge is not colibrì-specific; colibrì is just
+ * the reference OpenAI-SSE-text upstream.
+ */
+export const createOpenAiTextBridge = createColibriBridge;
+export const streamOpenAiText = streamColibri;
 
 /**
  * POST to colibrì's OpenAI gateway with `stream:true`, parse the JSON-SSE

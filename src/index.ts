@@ -25,7 +25,9 @@ export {
 
 export {
   createColibriBridge,
+  createOpenAiTextBridge,
   streamColibri,
+  streamOpenAiText,
   deepAnswerDescriptor,
   type ColibriBridgeOptions,
   type ColibriAnswer,

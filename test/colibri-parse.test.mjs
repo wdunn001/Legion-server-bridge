@@ -3,7 +3,7 @@
 // token counting, [DONE] termination, onDelta cadence, and the
 // idle-timeout path — without depending on a real model.
 import http from 'node:http';
-import { streamColibri } from './dist/colibri.js';
+import { streamColibri } from '../dist/colibri.js';
 
 function sse(lines) {
   return lines.map((o) => (o === '[DONE]' ? 'data: [DONE]\n\n' : `data: ${JSON.stringify(o)}\n\n`)).join('');
