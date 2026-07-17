@@ -30,11 +30,14 @@ import {
 } from '@unstable-legion/core';
 import { joinServerMesh } from './peer.js';
 import { createCodecHttpBridge } from './bridge.js';
+import { createColibriBridge } from './colibri.js';
 
 interface CliConfig {
   appId: string;
   roomId: string;
   nick: string;
+  /** Upstream engine: 'codec' (token-id sglang/vLLM) or 'colibri' (OpenAI-SSE text). */
+  engine: 'codec' | 'colibri';
   modelId: string;
   mapId: string;
   codecUrl: string;
@@ -60,9 +63,11 @@ function parseFlags(argv: readonly string[]): Partial<CliConfig> {
     ...(out.appId ? { appId: out.appId } : {}),
     ...(out.roomId ? { roomId: out.roomId } : {}),
     ...(out.nick ? { nick: out.nick } : {}),
+    ...(out.engine === 'colibri' || out.engine === 'codec' ? { engine: out.engine } : {}),
     ...(out.modelId ? { modelId: out.modelId } : {}),
     ...(out.mapId ? { mapId: out.mapId } : {}),
-    ...(out.codecUrl ? { codecUrl: out.codecUrl } : {}),
+    // `--colibri-url` is an alias for `--codec-url` when engine=colibri.
+    ...(out.codecUrl ? { codecUrl: out.codecUrl } : out.colibriUrl ? { codecUrl: out.colibriUrl } : {}),
     ...(out.systemPrompt ? { systemPrompt: out.systemPrompt } : {}),
     ...(out.relayUrls ? { relayUrlsRaw: out.relayUrls } : {}),
     ...(skillsRaw ? { skills: skillsRaw.split(',').map((s) => s.trim()).filter(Boolean) } : {}),
@@ -81,9 +86,14 @@ function fromEnv(): Partial<CliConfig> {
     ...(env.LEGION_APP_ID ? { appId: env.LEGION_APP_ID } : {}),
     ...(env.LEGION_ROOM_ID ? { roomId: env.LEGION_ROOM_ID } : {}),
     ...(env.LEGION_NICK ? { nick: env.LEGION_NICK } : {}),
+    ...(env.LEGION_ENGINE === 'colibri' || env.LEGION_ENGINE === 'codec' ? { engine: env.LEGION_ENGINE } : {}),
     ...(env.LEGION_MODEL_ID ? { modelId: env.LEGION_MODEL_ID } : {}),
     ...(env.LEGION_MAP_ID ? { mapId: env.LEGION_MAP_ID } : {}),
-    ...(env.LEGION_CODEC_URL ? { codecUrl: env.LEGION_CODEC_URL } : {}),
+    ...(env.LEGION_CODEC_URL
+      ? { codecUrl: env.LEGION_CODEC_URL }
+      : env.LEGION_COLIBRI_URL
+        ? { codecUrl: env.LEGION_COLIBRI_URL }
+        : {}),
     ...(env.LEGION_SYSTEM_PROMPT ? { systemPrompt: env.LEGION_SYSTEM_PROMPT } : {}),
     ...(env.LEGION_RELAY_URLS ? { relayUrlsRaw: env.LEGION_RELAY_URLS } : {}),
     ...(env.LEGION_SKILLS ? { skills: env.LEGION_SKILLS.split(',').map((s) => s.trim()).filter(Boolean) } : {}),
@@ -103,6 +113,7 @@ function resolveConfig(): CliConfig {
     appId: args.appId ?? env.appId ?? 'unstable-legion-demo-v0',
     roomId: args.roomId ?? env.roomId ?? 'legion-demo',
     nick: args.nick ?? env.nick ?? `bridge-${selfId.slice(0, 6)}`,
+    engine: args.engine ?? env.engine ?? 'codec',
     modelId: args.modelId ?? env.modelId,
     mapId: args.mapId ?? env.mapId,
     codecUrl: args.codecUrl ?? env.codecUrl,
@@ -117,8 +128,15 @@ function resolveConfig(): CliConfig {
   };
   const missing: string[] = [];
   if (!cfg.modelId) missing.push('--model-id (or LEGION_MODEL_ID)');
-  if (!cfg.mapId) missing.push('--map-id (or LEGION_MAP_ID)');
-  if (!cfg.codecUrl) missing.push('--codec-url (or LEGION_CODEC_URL)');
+  // colibrì ships text — no tokenizer map needed. Codec needs a map id.
+  if (cfg.engine === 'codec' && !cfg.mapId) missing.push('--map-id (or LEGION_MAP_ID)');
+  if (!cfg.codecUrl) {
+    missing.push(
+      cfg.engine === 'colibri'
+        ? '--colibri-url (or LEGION_COLIBRI_URL)'
+        : '--codec-url (or LEGION_CODEC_URL)',
+    );
+  }
   if (missing.length > 0) {
     console.error('legion-bridge: missing required config:', missing.join(', '));
     process.exit(2);
@@ -128,9 +146,12 @@ function resolveConfig(): CliConfig {
 
 async function main(): Promise<void> {
   const cfg = resolveConfig();
+  // The tool this bridge advertises depends on the upstream engine.
+  const engineTool = cfg.engine === 'colibri' ? 'deep_answer' : 'engine_run';
+  const toolNames = [engineTool, 'ping'];
   console.log('[legion-bridge] selfId=%s nick=%s', selfId, cfg.nick);
-  console.log('[legion-bridge] room=%s model=%s map=%s', cfg.roomId, cfg.modelId, cfg.mapId);
-  console.log('[legion-bridge] codec endpoint=%s', cfg.codecUrl);
+  console.log('[legion-bridge] engine=%s room=%s model=%s', cfg.engine, cfg.roomId, cfg.modelId);
+  console.log('[legion-bridge] %s endpoint=%s', cfg.engine, cfg.codecUrl);
 
   // Merge default brokers with optional extras, drop the known-flaky.
   const extras = cfg.relayUrlsRaw
@@ -187,12 +208,11 @@ async function main(): Promise<void> {
   const registry = new ToolRegistry();
   registerBuiltinTools(registry);
 
-  const advertisedTools = registry.descriptorsFor(['engine_run', 'ping']);
-  // `engine_run` is registered by the bridge below — add a placeholder
-  // descriptor to the cap so the cap announcement carries it.
-  // (registry.descriptorsFor reads from the registry; the bridge call
-  //  immediately after adds engine_run, so the descriptors at cap-mint
-  //  time will already include it if we register first. Do that.)
+  // The engine tool (`engine_run` / `deep_answer`) is registered by the
+  // bridge below; `ping` is a builtin. `descriptorsFor` reads the current
+  // registry, so at first mint only `ping` is present — we re-broadcast
+  // the cap after the bridge registers its tool.
+  const advertisedTools = registry.descriptorsFor(toolNames);
 
   const peer = await joinServerMesh({
     // Trystero's JoinRoom has a stricter type than our generic JoinRoomFn;
@@ -221,16 +241,25 @@ async function main(): Promise<void> {
     },
   });
 
-  // Register engine_run via the bridge; updates the registry but the
-  // cap-announcement was already minted. Re-broadcast the cap with the
-  // updated tool list so peers see engine_run.
-  const dispose = createCodecHttpBridge({
-    peer,
-    registry,
-    baseUrl: cfg.codecUrl,
-    modelId: cfg.modelId,
-    defaults: { max_tokens: 512, temperature: 0.7, top_p: 0.95 },
-  });
+  // Register the engine tool via the matching bridge; updates the
+  // registry, then we re-broadcast the cap so peers see the tool.
+  const dispose =
+    cfg.engine === 'colibri'
+      ? createColibriBridge({
+          peer,
+          registry,
+          baseUrl: cfg.codecUrl,
+          modelId: cfg.modelId,
+          defaults: { max_tokens: 512, temperature: 0.7, top_p: 0.9 },
+          systemPrompt: cfg.systemPrompt,
+        })
+      : createCodecHttpBridge({
+          peer,
+          registry,
+          baseUrl: cfg.codecUrl,
+          modelId: cfg.modelId,
+          defaults: { max_tokens: 512, temperature: 0.7, top_p: 0.95 },
+        });
 
   // Re-broadcast cap with the fully-populated tool list.
   peer.setCap({
@@ -241,7 +270,7 @@ async function main(): Promise<void> {
     available: true,
     skills: cfg.skills,
     systemPromptSummary: cfg.systemPrompt.slice(0, 120),
-    tools: registry.descriptorsFor(['engine_run', 'ping']),
+    tools: registry.descriptorsFor(toolNames),
     ...(cfg.authoritative.length > 0 ? { authoritative: cfg.authoritative } : {}),
     ...(cfg.delegating.length > 0 ? { delegating: cfg.delegating } : {}),
   });
@@ -251,7 +280,7 @@ async function main(): Promise<void> {
   // browsers; we do it manually here.
   peer.onTool(async (frame, peerId) => {
     if (frame.kind !== 'call') return;
-    const result = await registry.dispatch(frame, ['engine_run', 'ping']);
+    const result = await registry.dispatch(frame, toolNames);
     await peer.sendTool({ kind: 'result', ...result }, peerId);
   });
 
@@ -265,7 +294,7 @@ async function main(): Promise<void> {
   process.on('SIGINT', () => shutdown('SIGINT'));
   process.on('SIGTERM', () => shutdown('SIGTERM'));
 
-  console.log('[legion-bridge] joined room · advertising engine_run. Ctrl-C to leave.');
+  console.log(`[legion-bridge] joined room · advertising ${engineTool}. Ctrl-C to leave.`);
 }
 
 main().catch((err) => {

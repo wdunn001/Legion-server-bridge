@@ -23,6 +23,14 @@ export {
   type CodecHttpBridgeOptions,
 } from './bridge.js';
 
+export {
+  createColibriBridge,
+  streamColibri,
+  deepAnswerDescriptor,
+  type ColibriBridgeOptions,
+  type ColibriAnswer,
+} from './colibri.js';
+
 // Re-export the core wire types for ergonomics.
 export type {
   MeshPeerCap,
