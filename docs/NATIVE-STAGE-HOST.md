@@ -29,6 +29,29 @@ reimplementation of skippy-server's 592-line binary stage protocol. It runs the
   seam**: ranged reads for per-layer/per-expert streaming plug in here.
 - `shardStore` = an in-memory or fs-backed `ShardStore` (`{get,put}`).
 
+## Status (built + verified)
+
+- **WASM-in-Node** — proven, `test/wasm-node.test.mjs` (3/3). `src/wasmStage.ts`.
+- **Single-session serving loop** — the headless port of `useStageHost.ts`'s
+  framework-agnostic core is **done and protocol-verified**:
+  - `src/nodeStageClient.ts` — `StageHandle` → session client surface.
+  - `src/stageHost.ts` — `attachStageHost()` serving loop (`stage.session.open`/
+    `stage.load`/`ping`/`stop` + `sf` frame → `prefill`/`decode` → `stage.token`)
+    + `stageHostCapFragment()`.
+  - `src/stageHostEntry.ts` — `startStageHost()` composition (load stage in Node
+    + attach + cap fragment).
+  - `test/stage-host.integration.test.mts` (2/2) — drives the loop through the
+    REAL mesh wire protocol (mesh-core codecs + stage-runtime activation-wire
+    encoder) with a fake peer/engine: open→accept, real `sf` frame→`prefill`→
+    `stage.token`, spoof/unknown-session drops. No weights/WASM needed.
+  - All five modules typecheck against the real dep types.
+
+**Remaining for a live end-to-end run:** (1) CLI `--engine=stage` wiring in
+`cli.ts` (parse `--stage-descriptor`/`--shard-dir`, call `startStageHost`, merge
+cap via `peer.setCap`) and start the process with `--experimental-wasm-jspi`;
+(2) a weights-backed run against a real `runDriverStageSession` driver (proven
+OLMoE/Qwen3-8B stages). Then the ladder below.
+
 ## The remaining work: a headless port of the host role
 
 mesh-core (`@unstable-legion/core`, already a bridge dep) owns the pipeline
