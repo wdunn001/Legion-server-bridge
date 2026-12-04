@@ -36,6 +36,7 @@
   },
   "dependencies": {
     "@unstable-legion/core": "file:../unstable-legion/packages/mesh-core",
+    "@unstable-legion/stage-runtime": "file:../legion-stage-runtime/packages/stage-runtime",
     "@msgpack/msgpack": "^3.0.0",
     "@trystero-p2p/mqtt": "^0.24.0",
     "node-datachannel": "^0.27.0"
